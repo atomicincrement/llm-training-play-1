@@ -1,0 +1,14 @@
+[package]
+name = "llm-training-play-1"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# HuggingFace tokenizers — loads Qwen's tokenizer.json (BPE via tiktoken vocab)
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# N-dimensional arrays — the only numeric/linear-algebra dependency
+ndarray = "0.16"
+# Fast streaming XML parser — used to extract <text> content from enwik8
+quick-xml = "0.39"
+# Random number generation — weight initialisation
+rand = "0.9"

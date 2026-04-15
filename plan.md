@@ -67,7 +67,7 @@ Architecture follows **Qwen2.5** design decisions throughout.
   - Learned per-dimension scale `weight` initialised to 1, no bias
 - Applied before attention and FFN (pre-norm), and once after the final block
 
-### 7. Transformer Block - block.rs
+### 7. Transformer Block - block.rs ✅
 - **Pre-norm** residual layout (same as Qwen2.5):
   - `x = x + Attention(RMSNorm(x))`
   - `x = x + FFN(RMSNorm(x))`

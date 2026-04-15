@@ -61,7 +61,7 @@ Architecture follows **Qwen2.5** design decisions throughout.
   - `SiLU(x) = x * sigmoid(x)`
 - **No bias** on any FFN weight (Qwen2.5 style)
 
-### 6. RMSNorm - rmsnorm.rs
+### 6. RMSNorm - rmsnorm.rs ✅
 - Qwen2.5 uses **RMSNorm** (not LayerNorm — no mean subtraction):
   - `rms = sqrt(mean(x^2) + eps)`, then `out = x / rms * weight`
   - Learned per-dimension scale `weight` initialised to 1, no bias

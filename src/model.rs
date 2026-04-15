@@ -28,6 +28,7 @@ use crate::attention::RopeTable;
 use crate::block::Block;
 use crate::config::Config;
 use crate::embeddings::{normal_array2, Embedding};
+use crate::optimizer::AdamW;
 use crate::rmsnorm::RMSNorm;
 
 // ─── forward cache ────────────────────────────────────────────────────────────
@@ -51,6 +52,7 @@ pub struct Model {
     pub w_head_grad: Array2<f32>,
 
     rope: RopeTable,
+    pub max_seq_len: usize,
     cache: Option<Box<Cache>>,
 }
 
@@ -66,6 +68,7 @@ impl Model {
             w_head: normal_array2(cfg.d_model, cfg.vocab_size, 0.02, rng),
             w_head_grad: Array2::zeros([cfg.d_model, cfg.vocab_size]),
             rope,
+            max_seq_len: cfg.max_seq_len,
             cache: None,
         }
     }
@@ -150,6 +153,186 @@ impl Model {
         self.final_norm.apply_sgd(lr);
         self.w_head.scaled_add(-lr, &self.w_head_grad);
     }
+
+    // ── AdamW ─────────────────────────────────────────────────────────────────
+
+    /// Apply one AdamW step to every parameter in the model.
+    ///
+    /// Parameter tensors are visited in a fixed order (embedding → blocks →
+    /// final_norm → w_head) so the moment-buffer indices stay consistent.
+    ///
+    /// Weight decay is applied to all weights **except** RMSNorm scales and
+    /// the embedding table, following the Qwen2.5 convention.
+    ///
+    /// Call `opt.increment_step()` once before this method.
+    pub fn adamw_step(&mut self, opt: &mut AdamW) {
+        let mut idx = 0usize;
+
+        // Helper: update a 2-D param tensor (contiguous row-major Array2).
+        macro_rules! step2 {
+            ($w:expr, $g:expr, $wd:expr) => {{
+                let w_sl = $w.as_slice_mut().unwrap();
+                let g_sl = $g.as_slice().unwrap();
+                opt.step_slice(w_sl, g_sl, idx, $wd);
+                idx += 1;
+            }};
+        }
+        macro_rules! step1 {
+            ($w:expr, $g:expr, $wd:expr) => {{
+                let w_sl = $w.as_slice_mut().unwrap();
+                let g_sl = $g.as_slice().unwrap();
+                opt.step_slice(w_sl, g_sl, idx, $wd);
+                idx += 1;
+            }};
+        }
+
+        // Embedding — no weight decay.
+        step2!(self.embedding.weight, self.embedding.grad, false);
+
+        for block in &mut self.blocks {
+            // RMSNorm weights — no weight decay.
+            step1!(block.norm1.weight, block.norm1.weight_grad, false);
+            // Attention weights — weight decay.
+            step2!(block.attn.w_q, block.attn.w_q_grad, true);
+            step2!(block.attn.w_k, block.attn.w_k_grad, true);
+            step2!(block.attn.w_v, block.attn.w_v_grad, true);
+            step2!(block.attn.w_o, block.attn.w_o_grad, true);
+            // RMSNorm weights — no weight decay.
+            step1!(block.norm2.weight, block.norm2.weight_grad, false);
+            // FFN weights — weight decay.
+            step2!(block.ffn.w_gate, block.ffn.w_gate_grad, true);
+            step2!(block.ffn.w_up,   block.ffn.w_up_grad,   true);
+            step2!(block.ffn.w_down, block.ffn.w_down_grad, true);
+        }
+
+        // Final norm — no weight decay.
+        step1!(self.final_norm.weight, self.final_norm.weight_grad, false);
+        // LM head — weight decay.
+        step2!(self.w_head, self.w_head_grad, true);
+    }
+
+    // ── Gradient utilities ────────────────────────────────────────────────────
+
+    /// Global L2 norm of all gradient tensors (for gradient clipping).
+    pub fn grad_l2_norm(&self) -> f32 {
+        let mut sq: f32 = 0.0;
+        sq += self.embedding.grad.iter().map(|g| g * g).sum::<f32>();
+        for block in &self.blocks {
+            sq += block.norm1.weight_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.attn.w_q_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.attn.w_k_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.attn.w_v_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.attn.w_o_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.norm2.weight_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.ffn.w_gate_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.ffn.w_up_grad.iter().map(|g| g * g).sum::<f32>();
+            sq += block.ffn.w_down_grad.iter().map(|g| g * g).sum::<f32>();
+        }
+        sq += self.final_norm.weight_grad.iter().map(|g| g * g).sum::<f32>();
+        sq += self.w_head_grad.iter().map(|g| g * g).sum::<f32>();
+        sq.sqrt()
+    }
+
+    /// Scale every gradient tensor by `scale` (used for gradient clipping).
+    pub fn scale_grads(&mut self, scale: f32) {
+        self.embedding.grad.mapv_inplace(|g| g * scale);
+        for block in &mut self.blocks {
+            block.norm1.weight_grad.mapv_inplace(|g| g * scale);
+            block.attn.w_q_grad.mapv_inplace(|g| g * scale);
+            block.attn.w_k_grad.mapv_inplace(|g| g * scale);
+            block.attn.w_v_grad.mapv_inplace(|g| g * scale);
+            block.attn.w_o_grad.mapv_inplace(|g| g * scale);
+            block.norm2.weight_grad.mapv_inplace(|g| g * scale);
+            block.ffn.w_gate_grad.mapv_inplace(|g| g * scale);
+            block.ffn.w_up_grad.mapv_inplace(|g| g * scale);
+            block.ffn.w_down_grad.mapv_inplace(|g| g * scale);
+        }
+        self.final_norm.weight_grad.mapv_inplace(|g| g * scale);
+        self.w_head_grad.mapv_inplace(|g| g * scale);
+    }
+
+    // ── Inference / autoregressive generation ─────────────────────────────────
+
+    /// Generate `max_new_tokens` tokens autoregressively.
+    ///
+    /// At each step the model sees up to `max_seq_len` of the most recent
+    /// tokens.  The next token is sampled from the last-position logits using
+    /// temperature scaling and top-p (nucleus) sampling.
+    ///
+    /// Returns only the newly generated token IDs (not the prompt).
+    pub fn generate(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        rng: &mut impl Rng,
+    ) -> Vec<u32> {
+        let mut ids = prompt_ids.to_vec();
+        for _ in 0..max_new_tokens {
+            // Truncate to context window.
+            let start = ids.len().saturating_sub(self.max_seq_len);
+            let ctx = &ids[start..];
+            let logits = self.forward(ctx);
+            let last_row = logits.row(logits.nrows() - 1);
+            let next = nucleus_sample(last_row.as_slice().unwrap(), temperature, top_p, rng);
+            ids.push(next);
+        }
+        ids[prompt_ids.len()..].to_vec()
+    }
+}
+
+// ─── nucleus sampling helper ──────────────────────────────────────────────────
+
+/// Sample one token ID from `logits` using temperature + top-p nucleus sampling.
+///
+/// 1. Divide logits by `temperature` (higher → more random; 1.0 = unchanged).
+/// 2. Softmax.
+/// 3. Sort tokens by descending probability.
+/// 4. Keep the smallest prefix whose cumulative probability ≥ `top_p`.
+/// 5. Renormalise and sample.
+pub fn nucleus_sample(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    rng: &mut impl Rng,
+) -> u32 {
+    assert!(!logits.is_empty());
+    let temp = temperature.max(1e-6);
+
+    // Temperature + numerically-stable softmax.
+    let max_v = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<f32> = logits.iter().map(|&l| ((l - max_v) / temp).exp()).collect();
+    let sum: f32 = probs.iter().sum();
+    for p in &mut probs { *p /= sum; }
+
+    // Sort indices by descending probability.
+    let mut indices: Vec<usize> = (0..logits.len()).collect();
+    indices.sort_unstable_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+
+    // Nucleus: keep tokens until cumulative mass ≥ top_p.
+    let mut cum = 0.0_f32;
+    let mut cutoff = indices.len();
+    for (k, &i) in indices.iter().enumerate() {
+        cum += probs[i];
+        if cum >= top_p {
+            cutoff = k + 1;
+            break;
+        }
+    }
+    indices.truncate(cutoff);
+
+    // Renormalise over nucleus.
+    let nucleus_sum: f32 = indices.iter().map(|&i| probs[i]).sum();
+    let r: f32 = rng.random::<f32>() * nucleus_sum;
+    let mut acc = 0.0_f32;
+    for &i in &indices {
+        acc += probs[i];
+        if acc >= r {
+            return i as u32;
+        }
+    }
+    *indices.last().unwrap() as u32
 }
 
 // ─── tests ────────────────────────────────────────────────────────────────────

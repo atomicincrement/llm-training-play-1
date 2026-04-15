@@ -78,13 +78,13 @@ Architecture follows **Qwen2.5** design decisions throughout.
 - Linear projection `[d_model] → [vocab_size]` (unshared; separate weight from embedding table)
 - Produces unnormalized logits for the next token
 
-### 9. Loss Function
+### 9. Loss Function ✅
 - Cross-entropy over the shifted sequence:
   - Logits: `[batch, seq_len, vocab_size]`, targets: `[batch, seq_len]` (input shifted by 1)
   - numerically stable: subtract `max(logits)` before `exp`
 - Average over all non-padding positions in the batch
 
-### 10. Backpropagation (Manual)
+### 10. Backpropagation (Manual) ✅
 - Since ndarray has no autograd, implement backward passes by hand for each operation:
   - **Cross-entropy + softmax**: combined gradient `dL/dlogits = softmax(logits) − one_hot(target)`
   - **Linear layer**: `dL/dW = input^T @ dL/dout`, `dL/dinput = dL/dout @ W^T`
@@ -95,24 +95,24 @@ Architecture follows **Qwen2.5** design decisions throughout.
   - **GQA attention**: sum Q-head gradients into shared KV-head gradients
 - Accumulate gradients into arrays matching each parameter's shape
 
-### 11. Optimizer
+### 11. Optimizer ✅
 - **AdamW** (same as Qwen training):
   - Maintain `m` (first moment) and `v` (second moment) arrays per parameter
   - Weight decay applied directly to weights (decoupled, not via gradient)
   - No weight decay on `RMSNorm` scale weights or embedding table
   - Cosine learning-rate schedule with linear warm-up
 
-### 12. Training Loop
+### 12. Training Loop ✅
 - For each iteration: sample a batch → forward → loss → backward → clip gradients → AdamW step
 - Log loss and bits-per-byte every N steps
 - Save checkpoints as `.npz`-style binary blobs (one file per parameter array)
 
-### 13. Inference / Sampling
+### 13. Inference / Sampling ✅
 - Implement temperature sampling and top-p (nucleus) sampling — the same defaults Qwen uses
 - Run the forward pass autoregressively: feed the model its own output one token at a time
 - Decode the output token IDs back to text with `Tokeniser::decode`
 
-### 14. Evaluation
+### 14. Evaluation ✅
 - Measure perplexity on the enwik8 validation split: `exp(average cross-entropy loss)`
 - Report bits-per-byte: `loss / ln(2)` (standard enwik8 metric)
 - Spot-check generated text quality

@@ -4,6 +4,7 @@ pub mod config;
 pub mod datapipeline;
 pub mod embeddings;
 pub mod ffn;
+pub mod model;
 pub mod rmsnorm;
 pub mod tokeniser;
 

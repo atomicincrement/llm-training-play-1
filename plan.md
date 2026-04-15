@@ -73,7 +73,7 @@ Architecture follows **Qwen2.5** design decisions throughout.
   - `x = x + FFN(RMSNorm(x))`
 - Stack `n_layers = 8` identical blocks
 
-### 8. Language Model Head - model.rs
+### 8. Language Model Head - model.rs ✅
 - Final `RMSNorm` applied to the last hidden state
 - Linear projection `[d_model] → [vocab_size]` (unshared; separate weight from embedding table)
 - Produces unnormalized logits for the next token

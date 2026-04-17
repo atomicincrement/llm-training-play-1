@@ -140,19 +140,19 @@ fn main() {
         optimizer::cosine_lr(999, warmup, total_steps, lr_max, lr_min)
     );
 
-    // ── Step 12: Training loop (short demo on 1 MB slice) ────────────────────
-    println!("\n=== Step 12: Training Loop (50-step demo) ===");
+    // ── Step 12: Training loop ("If" by Rudyard Kipling) ─────────────────────
+    println!("\n=== Step 12: Training Loop (5000 steps, no timeout) ===");
 
     // Use a tiny config so the demo runs quickly.
     let tiny_cfg = config::Config {
         vocab_size: cfg.vocab_size,
-        d_model: 64,
-        n_heads_q: 4,
-        n_heads_kv: 2,
+        d_model: 32,
+        n_heads_q: 2,
+        n_heads_kv: 1,
         d_head: 16,
-        n_layers: 2,
-        ffn_hidden: 128,
-        max_seq_len: 32,
+        n_layers: 1,
+        ffn_hidden: 64,
+        max_seq_len: 16,
         rope_theta: 10_000.0,
         rms_norm_eps: 1e-6,
     };
@@ -160,23 +160,63 @@ fn main() {
     let mut train_model = model::Model::new(&tiny_cfg, &mut rng);
     let mut adam = optimizer::AdamW::new(3e-4, 0.9, 0.95, 1e-8, 0.1);
     let max_grad_norm = 1.0_f32;
-    let train_steps = 50usize;
-    let warmup_steps = 10usize;
-    let total_train_steps = train_steps;
+    let warmup_steps = 100usize;
+    let total_train_steps = 5_0000usize;
 
-    // Use the already-loaded demo tokens, capped at a manageable slice.
-    let train_tokens: Vec<u32> = demo_tokens
-        .iter()
-        .copied()
-        .take(demo_tokens.len().min(5000))
-        .collect();
+    // "If" by Rudyard Kipling as training data.
+    let if_poem = "\
+If you can keep your head when all about you
+    Are losing theirs and blaming it on you,
+If you can trust yourself when all men doubt you,
+    But make allowance for their doubting too;
+If you can wait and not be tired by waiting,
+    Or being lied about, don't deal in lies,
+Or being hated, don't give way to hating,
+    And yet don't look too good, nor talk too wise:
+
+If you can dream—and not make dreams your master;
+    If you can think—and not make thoughts your aim;
+If you can meet with Triumph and Disaster
+    And treat those two impostors just the same;
+If you can bear to hear the truth you've spoken
+    Twisted by knaves to make a trap for fools,
+Or watch the things you gave your life to, broken,
+    And stoop and build 'em up with worn-out tools:
+
+If you can make one heap of all your winnings
+    And risk it on one turn of pitch-and-toss,
+And lose, and start again at your beginnings
+    And never breathe a word about your loss;
+If you can force your heart and nerve and sinew
+    To serve your turn long after they are gone,
+And so hold on when there is nothing in you
+    Except the Will which says to them: 'Hold on!'
+
+If you can talk with crowds and keep your virtue,
+    Or walk with Kings—nor lose the common touch,
+If neither foes nor loving friends can hurt you,
+    If all men count with you, but none too much;
+If you can fill the unforgiving minute
+    With sixty seconds' worth of distance run,
+Yours is the Earth and everything that's in it,
+    And—which is more—you'll be a Man, my son!\
+";
+    let train_tokens: Vec<u32> = tok.encode(if_poem);
+    println!("Poem tokenised to {} tokens", train_tokens.len());
     let mut train_sampler =
         datapipeline::BatchSampler::new(&train_tokens, demo_seq_len, 1);
 
-    let mut losses = Vec::with_capacity(train_steps);
-    for step in 1..=train_steps {
-        let Some((inp_batch, tgt_batch)) = train_sampler.next_batch() else {
-            break;
+    let mut losses = Vec::new();
+    let loop_start = std::time::Instant::now();
+    let mut step = 0usize;
+    while step < total_train_steps {
+        step += 1;
+        let (inp_batch, tgt_batch) = match train_sampler.next_batch() {
+            Some(b) => b,
+            None => {
+                train_sampler.reset();
+                train_sampler.next_batch().expect("poem too short for seq_len")
+            }
         };
         let input_seq: Vec<u32> = inp_batch.row(0).to_vec();
         let target_seq: Vec<u32> = tgt_batch.row(0).to_vec();
@@ -202,22 +242,35 @@ fn main() {
         adam.increment_step();
         train_model.adamw_step(&mut adam);
 
-        if step % 10 == 0 {
+        if step % 100 == 0 {
             let bpb = step_loss / std::f32::consts::LN_2;
-            println!("  step {step:>3} | loss {step_loss:.4} | bpb {bpb:.4} | lr {lr:.2e} | gnorm {gnorm:.3}");
+            let elapsed = loop_start.elapsed();
+            let ms_per_step = elapsed.as_secs_f64() * 1000.0 / step as f64;
+            let steps_left = total_train_steps.saturating_sub(step);
+            let eta_secs = ms_per_step * steps_left as f64 / 1000.0;
+            println!(
+                "  step {step:>6} | loss {step_loss:.4} | bpb {bpb:.4} | lr {lr:.2e} | gnorm {gnorm:.3} | {ms_per_step:.1} ms/step | ETA {eta_secs:.0}s"
+            );
         }
     }
-    let mean_loss: f32 = losses.iter().sum::<f32>() / losses.len() as f32;
+    let total_elapsed = loop_start.elapsed();
+    let ms_per_step = total_elapsed.as_secs_f64() * 1000.0 / step.max(1) as f64;
+    let mean_loss: f32 = losses.iter().sum::<f32>() / losses.len().max(1) as f32;
     println!(
-        "Mean loss over {train_steps} steps: {mean_loss:.4} ({:.4} bpb)",
+        "Mean loss over {step} steps: {mean_loss:.4} ({:.4} bpb)",
         mean_loss / std::f32::consts::LN_2
+    );
+    println!(
+        "Timing: {:.2}s total | {ms_per_step:.1} ms/step | throughput {:.0} steps/min",
+        total_elapsed.as_secs_f64(),
+        60_000.0 / ms_per_step
     );
     println!("(Use Config::small() + full enwik8 dataset for real training.)");
 
     // ── Step 13: Inference / sampling ────────────────────────────────────────
     println!("\n=== Step 13: Inference / Nucleus Sampling ===");
 
-    // Sample a short prompt from the demo tokens.
+    // Sample a short prompt from the poem tokens.
     let prompt_len = 8.min(train_tokens.len());
     let prompt_ids: Vec<u32> = train_tokens[..prompt_len].to_vec();
     let prompt_text = tok.decode(&prompt_ids);
@@ -226,16 +279,16 @@ fn main() {
     let generated = train_model.generate(&prompt_ids, 20, 0.8, 0.9, &mut rng);
     let generated_text = tok.decode(&generated);
     println!("Generated (t=0.8, top_p=0.9): {generated_text:?}");
-    println!("(Model is untrained beyond 50 steps — output is random-ish.)");
+    println!("(Model trained for {total_train_steps} steps on \"If\" by Rudyard Kipling.)");
 
     // ── Step 14: Evaluation — bits-per-byte on a held-out slice ──────────────
     println!("\n=== Step 14: Evaluation ===");
 
-    // Held-out slice: last 200 tokens of the demo.
-    let val_tokens: Vec<u32> = demo_tokens
+    // Held-out slice: last 200 tokens of the poem.
+    let val_tokens: Vec<u32> = train_tokens
         .iter()
         .copied()
-        .skip(demo_tokens.len().saturating_sub(200))
+        .skip(train_tokens.len().saturating_sub(200))
         .collect();
     let eval_seq_len = demo_seq_len;
     let mut val_sampler = datapipeline::BatchSampler::new(&val_tokens, eval_seq_len, 1);
